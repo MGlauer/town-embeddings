@@ -11,7 +11,9 @@ Reports
   (classification of ordered pairs of objects of the same pizza),
 * the accuracy of the predicted named pizza type,
 * how often the predictions violate the told subsumption and disjointness
-  axioms between named classes of the ontology.
+  axioms between named classes of the ontology,
+* whether the learned regions adhere to the semantics of the ontology (see
+  :mod:`potemkin.pizza.congruence`).
 """
 
 import argparse
@@ -121,12 +123,13 @@ def summary(results: dict) -> str:
 
 
 def main(argv=None):
+    from potemkin.pizza.congruence import congruence, congruence_summary
     from potemkin.pizza.train import load_checkpoint
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--data", required=True, help="Pizzaiolo dataset directory")
-    parser.add_argument("--out", help="Directory for metrics.json and predictions.jsonl")
+    parser.add_argument("--out", help="Directory for metrics.json, congruence.json and predictions.jsonl")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--crop-size", type=int, default=64)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -148,8 +151,12 @@ def main(argv=None):
         for name, row in results["roles"]["per_label"].items():
             if row["support"]:
                 print(f"  {name:28s} {row['f1']:.3f} {row['support']:6d}")
+    congruence_results = congruence(model, data, ontology, device=args.device)
+    print("\n" + congruence_summary(congruence_results))
     if args.out:
         os.makedirs(args.out, exist_ok=True)
+        with open(os.path.join(args.out, "congruence.json"), "w") as f:
+            json.dump(congruence_results, f, indent=2, ensure_ascii=False)
         with open(os.path.join(args.out, "metrics.json"), "w") as f:
             json.dump(results, f, indent=2, ensure_ascii=False)
         with open(os.path.join(args.out, "predictions.jsonl"), "w") as f:

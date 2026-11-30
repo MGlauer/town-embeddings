@@ -51,15 +51,16 @@ class GeometryNet(torch.nn.Module):
         max_windows = torch.max(self.town_windows_tensor, dim=-2)[0].unsqueeze(0)
 
         frame_containment = self._inside(min_frame, max_frame, points_2)
-        inner_frame_distance = self._inner_distance(min_frame, max_frame, points_2, p=self.p)
+        inner_frame_distance = self._inner_distance(min_frame, max_frame, points_2)
         outer_frame_distance = self._outer_distance(min_frame, max_frame, points_2, p=self.p)
 
         points_3 = points_2.unsqueeze(-2)
         window_containment = self._inside(min_windows, max_windows, points_3)
-        inner_window_distance = self._inner_distance(min_windows, max_windows, points_3, p=self.p)
+        inner_window_distance = self._inner_distance(min_windows, max_windows, points_3)
         outer_window_distance = self._outer_distance(min_windows, max_windows, points_3, p=self.p)
 
-        house_containment = frame_containment * (1 - torch.max(window_containment, dim=-1)[0])
+        # The product is 1 if there are no windows
+        house_containment = frame_containment * torch.prod(1 - window_containment, dim=-1)
         containment = torch.max(house_containment, dim=-1)[0]
 
         # Soft containment: a box contains a point with "probability" prod_d σ((p-l)/τ)·σ((u-p)/τ),
@@ -92,13 +93,19 @@ class GeometryNet(torch.nn.Module):
         return torch.prod((l <= p) * (p <= r), dim=-1)
 
     def _outer_distance(self, min_corner, max_corner, point, p=2):
+        """Distance a point has to move to get inside the box shrunk by the margin (0 if it is inside)."""
         margin = 0.1 * (max_corner - min_corner).detach()
         return self._norm(torch.relu(min_corner + margin - point) + torch.relu(point - max_corner + margin), dim=-1, p=p)
 
-    def _inner_distance(self, min_corner, max_corner, point, p=2):
+    def _inner_distance(self, min_corner, max_corner, point):
+        """Distance a point has to move to get outside the box enlarged by the margin (0 if it is outside).
+
+        Crossing a single face is enough to leave a box, so this is the minimum over all
+        dimensions (for every p-norm).
+        """
         margin = 0.1 * (max_corner - min_corner).detach()
-        return self._norm(
-            torch.minimum(torch.relu(max_corner + margin - point), torch.relu(point - min_corner + margin)), dim=-1, p=p)
+        per_dimension = torch.minimum(torch.relu(max_corner + margin - point), torch.relu(point - min_corner + margin))
+        return torch.min(per_dimension, dim=-1)[0]
 
     def _norm(self, point, p=2, dim=-1):
         if p is None:

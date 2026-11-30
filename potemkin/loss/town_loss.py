@@ -1,31 +1,45 @@
 import torch
 
+
+def _mean(loss, mask=None):
+    """Mean over all entries for which ``mask`` is true (default: all)."""
+    if mask is None:
+        return torch.mean(loss)
+    return torch.sum(loss * mask) / torch.clamp(torch.sum(mask), min=1)
+
+
 class DistanceLoss(torch.nn.Module):
+    """Distance-based loss for towns.
 
+    The loss of a point and a town is the distance by which the point (or the region) has to move
+    until the point is classified correctly *with a margin*. The margin is part of the distances
+    computed by :class:`potemkin.models.town_model.GeometryNet`: outer distances refer to shrunk
+    boxes, inner distances to enlarged ones. Hence, points that are classified correctly but lie
+    close to a boundary are still pushed away from it. Without this, points oscillate around the
+    boundaries if embeddings and regions are trained together.
+    """
 
-    def forward(self, input, target):
+    def forward(self, input, target, mask=None):
         """
-        Compute a distance-based loss for towns.
-        For false-positives: The point resides within a frame but not in a window. The loss is therefore
-        :param input:
-        :param target:
-        :return:
+        :param input: output of ``GeometryNet``
+        :param target: (points x classes) tensor, true iff the point belongs to the class
+        :param mask: optional tensor of the same shape, false for unknown targets that are to be ignored
         """
+        belongs = target.unsqueeze(-1).float()
 
-        frame_containment = input["crisp_frame_containment"]
-        inner_frame_distances_when_inside = input["inner_frame_distance"]*frame_containment
-        outer_frame_distances_when_outside = input["outer_frame_distance"]*(1-frame_containment)
-        house_containment = input["crisp_house_containment"]
-        containment = input["crisp_containment"].unsqueeze(-1)
-        inner_window_distances_when_inside = torch.sum(input["inner_window_distances"] * input["crisp_window_containment"],
-                                           dim=-1) * frame_containment
-        outer_window_distances_when_outside = torch.sum(input["outer_window_distances"] * (1 - input["crisp_window_containment"]),
-                                           dim=-1) * frame_containment
-        belongs = target.unsqueeze(-1)
-        fn_loss = torch.min(belongs * (1 - containment) * (outer_frame_distances_when_outside + inner_window_distances_when_inside), dim=-1)[0]
-        fp_loss = torch.max((~belongs) * containment * (inner_frame_distances_when_inside + outer_window_distances_when_outside), dim=-1)[0]
+        # To be in a house, a point must be inside its frame and outside *all* of its windows.
+        # To be in a town, being in the closest house is enough.
+        enter_house = input["outer_frame_distance"] + torch.sum(input["inner_window_distances"], dim=-1)
+        fn_loss = torch.min(belongs * enter_house, dim=-1)[0]
 
-        return torch.mean(fp_loss+fn_loss)
+        # To be outside a house, a point must be outside its frame or inside *one* of its windows,
+        # whichever is closer. To be outside a town, it must be outside of all houses.
+        leave_house = input["inner_frame_distance"]
+        if input["outer_window_distances"].shape[-1]:
+            leave_house = torch.minimum(leave_house, torch.min(input["outer_window_distances"], dim=-1)[0])
+        fp_loss = torch.sum((1 - belongs) * leave_house, dim=-1)
+
+        return _mean(fp_loss + fn_loss, mask)
 
 
 class SoftContainmentLoss(torch.nn.Module):
@@ -43,7 +57,7 @@ class SoftContainmentLoss(torch.nn.Module):
         super().__init__()
         self.pos_weight = pos_weight
 
-    def forward(self, input, target):
+    def forward(self, input, target, mask=None):
         target = target.float()
         loss = -(self.pos_weight * target * input["log_containment"] + (1 - target) * input["log_non_containment"])
-        return torch.mean(loss)
+        return _mean(loss, mask)
