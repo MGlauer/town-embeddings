@@ -26,3 +26,24 @@ class DistanceLoss(torch.nn.Module):
         fp_loss = torch.max((~belongs) * containment * (inner_frame_distances_when_inside + outer_window_distances_when_outside), dim=-1)[0]
 
         return torch.mean(fp_loss+fn_loss)
+
+
+class SoftContainmentLoss(torch.nn.Module):
+    """Binary cross-entropy on the soft containment computed by :class:`GeometryNet`.
+
+    A box contains a point with "probability" ``prod_d σ((p_d - l_d)/τ) σ((u_d - p_d)/τ)``. A house contains
+    it if its body does and none of its cut-outs does, and a town if at least one of its houses does
+    (treated as independent events). Far away from a box, ``-log σ`` grows linearly with the distance, so
+    this loss behaves like a distance loss but is smooth and considers all houses and cut-outs at once.
+
+    :param pos_weight: weight of positive examples (useful if positives are rare).
+    """
+
+    def __init__(self, pos_weight: float = 1.0):
+        super().__init__()
+        self.pos_weight = pos_weight
+
+    def forward(self, input, target):
+        target = target.float()
+        loss = -(self.pos_weight * target * input["log_containment"] + (1 - target) * input["log_non_containment"])
+        return torch.mean(loss)

@@ -1,1 +1,1 @@
-class_path: chebai_towns.loss.town_loss.DistanceLoss
+class_path: potemkin.loss.town_loss.DistanceLoss

@@ -1,10 +1,34 @@
-from typing import Dict, Any, Iterable
+from typing import Iterable, List
 
-from potemkin.towns.shape import FrameShape, Box
-from potemkin.towns.geometry import House, Town
-import torch
-from potemkin.towns.shape import Box
 import shapely
+import torch
+
+from potemkin.towns.geometry import House, Town
+from potemkin.towns.shape import Box
+
+def _log1mexp(x: torch.Tensor) -> torch.Tensor:
+    """Numerically stable ``log(1 - exp(x))`` for ``x <= 0``.
+
+    Both branches are evaluated on safe inputs, since ``torch.where`` also propagates
+    gradients (and NaNs) through the branch that is not selected.
+    """
+    x = torch.clamp(x, max=-1e-30)
+    near_zero = x > -0.6931
+    a = torch.log(-torch.expm1(torch.where(near_zero, x, torch.full_like(x, -1.0))))
+    b = torch.log1p(-torch.exp(torch.where(near_zero, torch.full_like(x, -1.0), x)))
+    return torch.where(near_zero, a, b)
+
+
+def _log_union(log_p: torch.Tensor, log_not_union: torch.Tensor) -> torch.Tensor:
+    """``log(1 - prod_i (1 - p_i))`` given ``log p_i`` (last dim) and ``log prod_i (1 - p_i)``.
+
+    If the union is unlikely, ``log(-expm1(·))`` loses its gradient; then ``log sum_i p_i`` is used instead
+    (relative error below 1e-3).
+    """
+    unlikely = log_not_union > -1e-3
+    exact = _log1mexp(torch.where(unlikely, torch.full_like(log_not_union, -1.0), log_not_union))
+    return torch.where(unlikely, torch.logsumexp(log_p, dim=-1), exact)
+
 
 class GeometryNet(torch.nn.Module):
 
@@ -15,6 +39,8 @@ class GeometryNet(torch.nn.Module):
         self.town_frame_tensor = torch.nn.Parameter(3-6*torch.rand((num_classes, num_houses_per_class, 2, embedding_dimensions)))
         self.town_windows_tensor = torch.nn.Parameter(3-6*torch.rand((num_classes, num_houses_per_class, num_windows_per_house, 2, embedding_dimensions)))
         self.p = 2
+        # Temperature of the soft containment (see :class:`potemkin.loss.town_loss.SoftContainmentLoss`)
+        self.temperature = 0.1
 
     def forward(self, points):
         points_2 = points.unsqueeze(1).unsqueeze(-2)
@@ -36,6 +62,13 @@ class GeometryNet(torch.nn.Module):
         house_containment = frame_containment * (1 - torch.max(window_containment, dim=-1)[0])
         containment = torch.max(house_containment, dim=-1)[0]
 
+        # Soft containment: a box contains a point with "probability" prod_d σ((p-l)/τ)·σ((u-p)/τ),
+        # a house is its body without its cut-outs, and a town is the (noisy-)union of its houses.
+        log_frame = self._log_soft_inside(min_frame, max_frame, points_2)
+        log_windows = self._log_soft_inside(min_windows, max_windows, points_3)
+        log_house = log_frame + torch.sum(_log1mexp(log_windows), dim=-1)
+        log_not_contained = torch.sum(_log1mexp(log_house), dim=-1)
+
         return dict(
             embeddings=points,
             crisp_frame_containment=frame_containment,
@@ -46,7 +79,14 @@ class GeometryNet(torch.nn.Module):
             outer_frame_distance=outer_frame_distance,
             inner_window_distances=inner_window_distance,
             outer_window_distances=outer_window_distance,
+            log_containment=_log_union(log_house, log_not_contained),
+            log_non_containment=log_not_contained,
         )
+
+    def _log_soft_inside(self, l, r, p):
+        t = self.temperature
+        return torch.sum(torch.nn.functional.logsigmoid((p - l) / t) + torch.nn.functional.logsigmoid((r - p) / t),
+                         dim=-1)
 
     def _inside(self, l, r, p):
         return torch.prod((l <= p) * (p <= r), dim=-1)
@@ -66,36 +106,31 @@ class GeometryNet(torch.nn.Module):
         else:
             return torch.sum(torch.abs(point)**p, dim=dim)**(1/p)
 
-    def _tensor_to_patch(self, tensor):
-        min_frame = torch.min(tensor, dim=-2)[0]
-        max_frame = torch.max(tensor, dim=-2)[0]
-        return shapely.box(min_frame[0].item(), min_frame[1].item(), max_frame[0].item(), max_frame[1].item())
+    def to_towns(self) -> List[Town]:
+        """Export the learned parameters as symbolic composite regions (one per class).
+
+        Each house's cut-outs are taken as is; as in the forward pass, a point
+        inside a cut-out is excluded even if the cut-out exceeds the body.
+        """
+        min_frame = torch.min(self.town_frame_tensor, dim=-2)[0].detach().cpu()
+        max_frame = torch.max(self.town_frame_tensor, dim=-2)[0].detach().cpu()
+        min_windows = torch.min(self.town_windows_tensor, dim=-2)[0].detach().cpu()
+        max_windows = torch.max(self.town_windows_tensor, dim=-2)[0].detach().cpu()
+        towns = []
+        for t in range(min_frame.shape[0]):
+            houses = []
+            for h in range(min_frame.shape[1]):
+                cutouts = [Box(min_windows[t, h, w], max_windows[t, h, w]) for w in range(min_windows.shape[2])]
+                houses.append(House(Box(min_frame[t, h], max_frame[t, h]), cutouts))
+            towns.append(Town(houses))
+        return towns
 
     def get_patches(self) -> Iterable[shapely.Geometry]:
-        towns = self.town_windows_tensor.shape[0]
-        houses = self.town_windows_tensor.shape[1]
-        windows = self.town_windows_tensor.shape[2]
-        town_shapes = []
-        for town in range(towns):
-            house_shapes = []
-            for house in range(houses):
-                house_shape = self._tensor_to_patch(self.town_frame_tensor[town, house])
-                for window in range(windows):
-                    window_shape = self._tensor_to_patch(self.town_windows_tensor[town, house, window])
-                    house_shape = shapely.difference(house_shape, window_shape)
-                house_shapes.append(house_shape)
-            town_shapes.append(shapely.union_all(house_shapes))
-        return town_shapes
+        return [town.get_patch() for town in self.to_towns()]
 
     def render(self, ax, colors):
-        for shape, color in zip(self.get_patches(), colors):
-            if isinstance(shape, shapely.MultiPolygon):
-                for geom in shape.geoms:
-                    xs, ys = geom.exterior.xy
-                    ax.fill(xs, ys, fc=color, ec='k', alpha=0.1)
-            else:
-                xs, ys = shape.exterior.xy
-                ax.fill(xs, ys, fc=color, ec='k', alpha=0.1)
+        for town, color in zip(self.to_towns(), colors):
+            town.render(ax, color)
 
 class TownModel(torch.nn.Module):
     def __init__(self, embedding_model, out_dim: int, num_houses_per_class=5, num_windows_per_house=4, *args, **kwargs):

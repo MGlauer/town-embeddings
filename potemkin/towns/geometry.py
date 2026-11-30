@@ -1,126 +1,213 @@
-import torch
+"""Perforated regions (houses) and composite regions (towns).
 
-from typing import FrozenSet, Generic, Union
+Terminology of the paper and the corresponding names in the code:
 
-from potemkin.towns.shape import FrameShape, Point, Box, _All, _Nothing, ALL, NOTHING
-from matplotlib import pyplot as plt
+=======================  ==========  =========================
+paper                    code        notation in the paper
+=======================  ==========  =========================
+sheet region             ``body``    B_H
+cut-out                  ``cutouts`` W_H (set of cut-outs)
+perforated region        ``House``   H = (B_H, W_H)
+composite region         ``Town``    T (finite set of houses)
+=======================  ==========  =========================
+
+A point lies in a house iff it lies in its body but in none of its cut-outs.
+A point lies in a town iff it lies in at least one of its houses.
+"""
+
+import typing
+from typing import FrozenSet, Iterable
+
 import numpy as np
 import shapely
+import torch
+from matplotlib import pyplot as plt
+
+from potemkin.towns.shape import Shape, Box
 
 
 class House:
-    frame: Union[FrameShape, _All]
-    windows: FrozenSet[FrameShape]
+    """An S-perforated region ``(B_H, W_H)``."""
 
-    def __init__(self, frame, windows):
-        self.frame = frame
-        self.windows = windows
+    body: Shape
+    cutouts: FrozenSet[Shape]
 
-    def __neg__(self) -> "Town":
-        houses = ([House(ALL, [self.frame])]
-                  + [House(window, NOTHING) for window in self.windows])
-        return Town(
-            houses = houses
-        )
+    def __init__(self, body: Shape, cutouts: Iterable[Shape] = ()):
+        self.body = body
+        self.cutouts = frozenset(cutouts)
 
-    def __and__(self, other):
-        return House(self.frame and other.frame, self.windows.union(other.windows))
+    # Backwards compatible aliases for the preliminary implementation
+    @property
+    def frame(self) -> Shape:
+        return self.body
 
-    def contains_points(self, points):
-        containments = self.detailed_containment(points)
-        return containments["frame_containment"] * (1-torch.max(containments["window_containments"], dim=0)[0])
+    @property
+    def windows(self) -> FrozenSet[Shape]:
+        return self.cutouts
 
-    def fuzzy_contains_points(self, points):
-        containments = self.detailed_containment(points)
-        return containments["frame_containment"] * (1-torch.max(containments["window_containments"], dim=0)[0])
+    # ------------------------------------------------------------------ #
+    # Boolean operations
+    # ------------------------------------------------------------------ #
+    def __and__(self, other: "House") -> "House":
+        """Intersection: intersect the bodies, pool the cut-outs."""
+        return House(self.body.intersection(other.body), self.cutouts | other.cutouts)
 
-    def detailed_containment(self, points):
-        frame_containment = self.frame.contains_points(points)
-        window_containment = torch.stack([(self.frame.intersection(w)).contains_points(points) for w in self.windows], dim=0)
-        return dict(frame_containment=frame_containment, window_containments=window_containment)
+    def complement(self, domain: Shape) -> "Town":
+        """Complement over the domain ``Δ``:
 
-    def detailed_distances(self, points, p=2):
-        frame_distance = self.frame.distance_to_points(points, p=p)
-        intersections = [w for w in self.windows if w != NOTHING]
-        inner_window_distances = None
-        outer_window_distances = None
-        center_window_distances = None
-        if intersections:
-            distances = [w.distance_to_points(points, p=p) for w in intersections]
-            inner_window_distances = torch.stack([d["inside"] for d in distances], dim=0)
-            outer_window_distances = torch.stack([d["outside"] for d in distances], dim=0)
-            center_window_distances = torch.stack([d["center"] for d in distances], dim=0)
-        return dict(inner_frame_distance=frame_distance["inside"], outer_frame_distance=frame_distance["outside"], center_frame_distance=frame_distance["center"], inner_window_distances=inner_window_distances, outer_window_distances=outer_window_distances, center_window_distances=center_window_distances)
+        ``{(Δ, {B_H})} ∪ {(B_H ∩ w, ∅) | w ∈ W_H}``
+        """
+        houses = [House(domain, {self.body})]
+        houses += [House(self.body.intersection(w)) for w in self.cutouts]
+        return Town(houses).simplify()
 
-    def render(self, ax: plt.Axes, color):
-        window_patches = [w.get_patch() for w in self.windows]
-        window_union = shapely.union_all(window_patches)
-        shape = shapely.difference(self.frame.get_patch(), window_union)
-        if not shapely.is_empty(shape):
-            if isinstance(shape, shapely.MultiPolygon):
-                for geom in shape.geoms:
-                    xs, ys = geom.exterior.xy
-                    ax.fill(xs, ys, fc=color, ec='k', alpha=0.1)
-            else:
-                xs, ys = shape.exterior.xy
-                ax.fill(xs, ys, fc=color, ec='k', alpha=0.1)
+    # ------------------------------------------------------------------ #
+    # Queries
+    # ------------------------------------------------------------------ #
+    def contains_points(self, points: torch.Tensor) -> torch.Tensor:
+        containment = self.body.contains_points(points)
+        for w in self.cutouts:
+            containment = containment * (1 - w.contains_points(points))
+        return containment
 
-    def consolidate(self):
-        self.windows = [self.frame.intersection(w) for w in self.windows]
+    def detailed_containment(self, points: torch.Tensor):
+        body_containment = self.body.contains_points(points)
+        if self.cutouts:
+            cutout_containment = torch.stack([w.contains_points(points) for w in self.cutouts], dim=0)
+        else:
+            cutout_containment = torch.zeros((0,) + body_containment.shape)
+        return dict(body_containment=body_containment, cutout_containments=cutout_containment)
+
+    def is_empty(self) -> bool:
+        """Exact: a house is empty iff its body is covered by its cut-outs."""
+        return self.body.is_covered_by(self.cutouts)
+
+    def simplify(self) -> "House":
+        """Remove cut-outs that do not intersect the body (semantics-preserving)."""
+        return House(self.body, {w for w in self.cutouts if not self.body.intersection(w).is_empty()})
+
+    # ------------------------------------------------------------------ #
+    # Misc
+    # ------------------------------------------------------------------ #
+    def __eq__(self, other):
+        return isinstance(other, House) and self.body == other.body and self.cutouts == other.cutouts
+
+    def __hash__(self):
+        return hash((self.body, self.cutouts))
+
+    def __repr__(self):
+        return f"House(body={self.body!r}, cutouts={set(self.cutouts)!r})"
+
+    def get_patch(self, clip: typing.Optional[Shape] = None) -> shapely.Geometry:
+        shape = self.body.get_patch(clip)
+        for w in self.cutouts:
+            shape = shapely.difference(shape, w.get_patch(clip))
+        return shape
+
+    def render(self, ax: plt.Axes, color, clip: typing.Optional[Shape] = None, **style):
+        _fill(ax, self.get_patch(clip), color, **style)
+
 
 class Town:
+    """An S-composite region: a finite set of houses."""
+
     houses: FrozenSet[House]
 
-    def __init__(self, houses):
-        self.houses = houses
-        self.color = list(np.random.choice(range(256), size=3)/255)
+    def __init__(self, houses: Iterable[House] = ()):
+        self.houses = frozenset(houses)
+        self.color = list(np.random.choice(range(256), size=3) / 255)
 
-    def __and__(self, other):
-        return Town(frozenset(h for a in other.houses for b in other.houses for h in (a and b)))
+    @classmethod
+    def top(cls, domain: Shape) -> "Town":
+        """``{(Δ, ∅)}``"""
+        return cls([House(domain)])
 
-    def __or__(self, other: "Town"):
-        return Town(self.houses.union(other.houses))
+    @classmethod
+    def bottom(cls) -> "Town":
+        """``∅``"""
+        return cls()
 
-    def __neg__(self):
+    # ------------------------------------------------------------------ #
+    # Boolean operations
+    # ------------------------------------------------------------------ #
+    def __and__(self, other: "Town") -> "Town":
+        """Conjunction: pairwise intersection of houses."""
+        return Town(a & b for a in self.houses for b in other.houses).simplify()
+
+    def __or__(self, other: "Town") -> "Town":
+        """Disjunction: union of the sets of houses."""
+        return Town(self.houses | other.houses)
+
+    def complement(self, domain: Shape) -> "Town":
+        """Conjunction of the complements of all houses (``top`` for the empty town)."""
+        result = Town.top(domain)
+        for house in self.houses:
+            result = result & house.complement(domain)
+        return result
+
+    # ------------------------------------------------------------------ #
+    # Queries
+    # ------------------------------------------------------------------ #
+    def contains_points(self, points: torch.Tensor) -> torch.Tensor:
         if not self.houses:
-            return ALL
-        else:
-            neg_town = None
-            for house in self.houses:
-                if neg_town is None:
-                    neg_town = not house
-                else:
-                    neg_town = neg_town and not house
-        return neg_town
-
-    def detailed_distances(self, points):
-        return [h.detailed_distances(points) for h in self.houses]
-
-    def contains_points(self, points):
+            return torch.zeros(points.shape[:-1], device=points.device)
         return torch.max(torch.stack([h.contains_points(points) for h in self.houses], dim=0), dim=0)[0]
 
-    def fuzzy_contains_points(self, points):
-        return torch.max(torch.stack([h.fuzzy_contains_points(points) for h in self.houses], dim=0), dim=0)[0]
+    def is_empty(self) -> bool:
+        return all(h.is_empty() for h in self.houses)
 
-    def render(self, ax: plt.Axes):
-        for h in self.houses:
-            h.render(ax, self.color)
+    def contains(self, other: "Town", domain: Shape) -> bool:
+        """``other ≤ self``: every point of ``other`` (in ``domain``) is a point of ``self``."""
+        return (other & Town.top(domain) & self.complement(domain)).is_empty()
 
-    def consolidate(self):
-        for h in self.houses:
-            h.consolidate()
+    def equivalent(self, other: "Town", domain: Shape) -> bool:
+        return self.contains(other, domain) and other.contains(self, domain)
+
+    def simplify(self) -> "Town":
+        """Drop empty houses and irrelevant cut-outs (semantics-preserving)."""
+        return Town(h.simplify() for h in self.houses if not h.is_empty())
+
+    # ------------------------------------------------------------------ #
+    # Misc
+    # ------------------------------------------------------------------ #
+    def __eq__(self, other):
+        return isinstance(other, Town) and self.houses == other.houses
+
+    def __hash__(self):
+        return hash(self.houses)
+
+    def __len__(self):
+        return len(self.houses)
+
+    def __iter__(self):
+        return iter(self.houses)
+
+    def __repr__(self):
+        return "Town({" + ", ".join(repr(h) for h in self.houses) + "})"
+
+    def get_patch(self, clip: typing.Optional[Shape] = None) -> shapely.Geometry:
+        return shapely.union_all([h.get_patch(clip) for h in self.houses])
+
+    def render(self, ax: plt.Axes, color=None, clip: typing.Optional[Shape] = None, **style):
+        _fill(ax, self.get_patch(clip), self.color if color is None else color, **style)
 
 
-if __name__=="__main__":
-    from matplotlib import pyplot as plt
-    frame = Box(torch.tensor(((10, 20), (30, 40))))
-    window_1 = Box(torch.tensor(((12, 22), (16, 24))))
-    window_2 = Box(torch.tensor(((13, 23), (45, 40))))
-    house = House(frame, [window_1, window_2])
-    ranges = torch.linspace(0, 50, 500)
-    a, b = torch.meshgrid(ranges, ranges, indexing="xy")
-    distance = house.distance_to_points(torch.stack((a, torch.flip(b, dims=(0,))), dim=-1))
-    ax = plt.gca()
-    plt.imshow(distance, cmap='hot', interpolation='nearest', extent=(0, 50, 0, 50))
-    house.render(ax, (0,1,0))
-    plt.show()
+def _fill(ax: plt.Axes, shape: shapely.Geometry, color, alpha=0.1, edgecolor="k", **kwargs):
+    """Draw a (multi-)polygon, holes included."""
+    from matplotlib.patches import PathPatch
+    from matplotlib.path import Path
+
+    if shape is None or shapely.is_empty(shape):
+        return
+    geoms = shape.geoms if hasattr(shape, "geoms") else [shape]
+    for geom in geoms:
+        if not isinstance(geom, shapely.Polygon) or geom.is_empty:
+            continue
+        vertices, codes = [], []
+        for ring in [geom.exterior, *geom.interiors]:
+            coords = np.asarray(ring.coords)
+            vertices.extend(coords)
+            codes.extend([Path.MOVETO] + [Path.LINETO] * (len(coords) - 2) + [Path.CLOSEPOLY])
+        patch = PathPatch(Path(np.asarray(vertices), codes), facecolor=color, edgecolor=edgecolor, alpha=alpha,
+                          **kwargs)
+        ax.add_patch(patch)

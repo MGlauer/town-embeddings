@@ -1,1 +1,1 @@
-class_path: chebai_towns.models.town_model.TownModel
+class_path: potemkin.models.town_model.TownModel
