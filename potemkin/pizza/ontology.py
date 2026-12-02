@@ -47,8 +47,9 @@ def nominal(name: str) -> str:
 
 class PizzaOntology:
     def __init__(self, path: str):
+        self.path = os.path.abspath(path)
         self.world = owlready2.World()
-        self.onto = self.world.get_ontology("file://" + os.path.abspath(path)).load()
+        self.onto = self.world.get_ontology("file://" + self.path).load()
         self._classes = {c.name: c for c in self.onto.classes()}
         self._props = {p.name: p for p in self.onto.object_properties()}
         self._individuals = {i.name: i for i in self.onto.individuals()}

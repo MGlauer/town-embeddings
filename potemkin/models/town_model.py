@@ -1,10 +1,15 @@
-from typing import Iterable, List
+from typing import Iterable, List, Optional
 
 import shapely
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from potemkin.towns.geometry import House, Town
 from potemkin.towns.shape import Box
+
+# Maximal size (points x classes x houses x windows x dimensions) that is processed at once
+MAX_ELEMENTS = 2 ** 24
+
 
 def _log1mexp(x: torch.Tensor) -> torch.Tensor:
     """Numerically stable ``log(1 - exp(x))`` for ``x <= 0``.
@@ -38,11 +43,64 @@ class GeometryNet(torch.nn.Module):
 
         self.town_frame_tensor = torch.nn.Parameter(3-6*torch.rand((num_classes, num_houses_per_class, 2, embedding_dimensions)))
         self.town_windows_tensor = torch.nn.Parameter(3-6*torch.rand((num_classes, num_houses_per_class, num_windows_per_house, 2, embedding_dimensions)))
+        # Inactive houses and windows do not exist: they are ignored everywhere
+        # (see :class:`potemkin.dynamics.ShapeDynamics`).
+        self.register_buffer("house_active", torch.ones((num_classes, num_houses_per_class), dtype=torch.bool))
+        self.register_buffer("window_active", torch.ones((num_classes, num_houses_per_class, num_windows_per_house),
+                                                         dtype=torch.bool))
         self.p = 2
         # Temperature of the soft containment (see :class:`potemkin.loss.town_loss.SoftContainmentLoss`)
         self.temperature = 0.1
 
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # All shapes are active in checkpoints from before these buffers were introduced.
+        for name in ("house_active", "window_active"):
+            state_dict.setdefault(prefix + name, torch.ones_like(getattr(self, name)))
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    @torch.no_grad()
+    def add_slots(self, houses: int = 0, windows: int = 0, optimizer: Optional[torch.optim.Optimizer] = None):
+        """Add memory for more (inactive) houses per town and windows per house, such that towns can have any
+        finite number of them. The state of the optimizer is kept.
+
+        The parameters are replaced, since the shape of a parameter cannot change."""
+        def grow(x, dims):
+            shape = list(x.shape)
+            for dim, count in dims:
+                shape[dim] += count
+            result = x.new_zeros(shape)
+            result[tuple(slice(s) for s in x.shape)] = x
+            return result
+
+        for name, dims in (("town_frame_tensor", [(1, houses)]), ("town_windows_tensor", [(1, houses), (2, windows)])):
+            old = getattr(self, name)
+            new = torch.nn.Parameter(grow(old.data, dims))
+            setattr(self, name, new)
+            if optimizer is not None:
+                for group in optimizer.param_groups:
+                    group["params"] = [new if p is old else p for p in group["params"]]
+                if old in optimizer.state:
+                    optimizer.state[new] = {
+                        k: grow(v, dims) if torch.is_tensor(v) and v.shape == old.shape else v
+                        for k, v in optimizer.state.pop(old).items()}
+        self.house_active = grow(self.house_active, [(1, houses)])
+        self.window_active = grow(self.window_active, [(1, houses), (2, windows)])
+
     def forward(self, points):
+        """Large inputs are processed in chunks. Their intermediate results are not stored but computed again in
+        the backward pass, since they need a lot of memory if there are many houses."""
+        size = max(1, MAX_ELEMENTS // max(1, self.town_frame_tensor[..., 0, :].numel(),
+                                          self.town_windows_tensor[..., 0, :].numel()))
+        if len(points) <= size:
+            return self._forward(points)
+        if torch.is_grad_enabled():
+            parts = [checkpoint(self._forward, chunk, use_reentrant=False, preserve_rng_state=False)
+                     for chunk in points.split(size)]
+        else:
+            parts = [self._forward(chunk) for chunk in points.split(size)]
+        return {key: torch.cat([part[key] for part in parts]) for key in parts[0]}
+
+    def _forward(self, points):
         points_2 = points.unsqueeze(1).unsqueeze(-2)
         min_frame = torch.min(self.town_frame_tensor, dim=-2)[0].unsqueeze(0)
         max_frame = torch.max(self.town_frame_tensor, dim=-2)[0].unsqueeze(0)
@@ -59,15 +117,22 @@ class GeometryNet(torch.nn.Module):
         inner_window_distance = self._inner_distance(min_windows, max_windows, points_3)
         outer_window_distance = self._outer_distance(min_windows, max_windows, points_3, p=self.p)
 
+        # Distances to inactive shapes: houses cannot be entered (and need not be left), and vice versa for windows
+        far = 1e4
+        frame_containment = frame_containment * self.house_active
+        inner_frame_distance = inner_frame_distance * self.house_active
+        outer_frame_distance = torch.where(self.house_active, outer_frame_distance, far)
+        window_containment = window_containment * self.window_active
+        inner_window_distance = inner_window_distance * self.window_active
+        outer_window_distance = torch.where(self.window_active, outer_window_distance, far)
+
         # The product is 1 if there are no windows
         house_containment = frame_containment * torch.prod(1 - window_containment, dim=-1)
         containment = torch.max(house_containment, dim=-1)[0]
 
         # Soft containment: a box contains a point with "probability" prod_d σ((p-l)/τ)·σ((u-p)/τ),
         # a house is its body without its cut-outs, and a town is the (noisy-)union of its houses.
-        log_frame = self._log_soft_inside(min_frame, max_frame, points_2)
-        log_windows = self._log_soft_inside(min_windows, max_windows, points_3)
-        log_house = log_frame + torch.sum(_log1mexp(log_windows), dim=-1)
+        log_house = self._log_house(points_2, self.town_frame_tensor, self.town_windows_tensor)
         log_not_contained = torch.sum(_log1mexp(log_house), dim=-1)
 
         return dict(
@@ -83,6 +148,41 @@ class GeometryNet(torch.nn.Module):
             log_containment=_log_union(log_house, log_not_contained),
             log_non_containment=log_not_contained,
         )
+
+    def _log_house(self, points, frames, windows):
+        """Logarithm of the soft containment in every house.
+
+        :param points: tensor that can be broadcast to (points x classes x houses x dimensions)
+        """
+        log_frame = self._log_soft_inside(frames.min(dim=-2)[0], frames.max(dim=-2)[0], points)
+        log_windows = self._log_soft_inside(windows.min(dim=-2)[0], windows.max(dim=-2)[0], points.unsqueeze(-2))
+        log_frame = torch.where(self.house_active, log_frame, -1e4)
+        log_windows = torch.where(self.window_active, log_windows, -1e4)
+        return log_frame + torch.sum(_log1mexp(log_windows), dim=-1)
+
+    def log_house_complement(self, points, detach=False):
+        """``log(1 - house(x))`` for (points x classes x houses x dimensions) points, one for each house."""
+        frames, windows = self.town_frame_tensor, self.town_windows_tensor
+        if detach:
+            frames, windows = frames.detach(), windows.detach()
+        return _log1mexp(self._log_house(points, frames, windows))
+
+    def log_town(self, points, detach=False):
+        """``log(town(x))`` for (points x classes x dimensions) points, one for each town."""
+        frames, windows = self.town_frame_tensor, self.town_windows_tensor
+        if detach:
+            frames, windows = frames.detach(), windows.detach()
+        log_house = self._log_house(points.unsqueeze(-2), frames, windows)
+        return _log_union(log_house, torch.sum(_log1mexp(log_house), dim=-1))
+
+    def box_membership(self, points):
+        """Which bodies (points x classes x houses) and which windows (points x classes x houses x windows)
+        contain which points? Inactive ones do not contain any."""
+        x = points[:, None, None, :]
+        frames, windows = self.town_frame_tensor, self.town_windows_tensor
+        in_frame = self._inside(frames.min(dim=-2)[0], frames.max(dim=-2)[0], x).bool()
+        in_window = self._inside(windows.min(dim=-2)[0], windows.max(dim=-2)[0], x.unsqueeze(-2)).bool()
+        return in_frame & self.house_active, in_window & self.window_active
 
     def _log_soft_inside(self, l, r, p):
         t = self.temperature
@@ -127,7 +227,10 @@ class GeometryNet(torch.nn.Module):
         for t in range(min_frame.shape[0]):
             houses = []
             for h in range(min_frame.shape[1]):
-                cutouts = [Box(min_windows[t, h, w], max_windows[t, h, w]) for w in range(min_windows.shape[2])]
+                if not self.house_active[t, h]:
+                    continue
+                cutouts = [Box(min_windows[t, h, w], max_windows[t, h, w]) for w in range(min_windows.shape[2])
+                           if self.window_active[t, h, w]]
                 houses.append(House(Box(min_frame[t, h], max_frame[t, h]), cutouts))
             towns.append(Town(houses))
         return towns

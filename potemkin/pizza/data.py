@@ -126,6 +126,55 @@ def preprocess(dataset_dir: str, ontology: PizzaOntology = None, crop_size: int 
     return data
 
 
+def all_pairs(data: dict):
+    """All ordered pairs of distinct objects of the same pizza, in the same order as in :class:`PizzaDataset`.
+
+    :return: (pairs x 2) indices of the objects, (pairs x roles) labels, and the offsets of the pairs of all pizzas
+    """
+    dataset = PizzaDataset(data)
+    pairs, labels, offsets = [], [], [0]
+    for i in range(len(dataset)):
+        item = dataset[i]
+        pairs.append(item["pairs"] + data["offsets"][i])
+        labels.append(item["pair_labels"])
+        offsets.append(offsets[-1] + len(pairs[-1]))
+    return torch.cat(pairs), torch.cat(labels), torch.tensor(offsets)
+
+
+def cross_pairs(data: dict, count: int = 50_000, seed: int = 0):
+    """A fixed selection of about ``count`` random pairs of objects of different pizzas.
+
+    As most objects are toppings, 80% of them are pairs of a pizza and any object (half of them in each direction),
+    and 10% are pairs of two pizzas. They only have known labels if they are known to be unrelated, see
+    :class:`potemkin.loss.region_loss.ObservedRelations`.
+
+    :return: (pairs x 2) indices of the objects, (pairs x roles) mask of known labels (all of them are negative)
+    """
+    generator = torch.Generator().manual_seed(seed)
+    offsets, labels = data["offsets"], data["labels"].bool()
+    n, roles = len(labels), len(data["roles"])
+    sizes = offsets[1:] - offsets[:-1]
+    pizza = torch.repeat_interleave(torch.arange(len(sizes)), sizes)
+    types, kind = torch.unique(labels, dim=0, return_inverse=True)
+    p, r, a, b = data["role_pairs"].T
+    a, b = offsets[p] + a, offsets[p] + b
+    a, b, r = a[a != b], b[a != b], r[a != b]
+    successor = torch.zeros((n, len(types), roles), dtype=torch.bool)
+    predecessor = torch.zeros_like(successor)
+    successor[a, kind[b], r] = True
+    predecessor[b, kind[a], r] = True
+
+    def pick(pool, size):
+        return pool[torch.randint(len(pool), (size,), generator=generator)]
+
+    objects, pizzas = torch.arange(n), offsets[:-1]  # the pizza is the first object of every scene
+    parts = [(pizzas, objects, .4), (objects, pizzas, .4), (pizzas, pizzas, .1), (objects, objects, .1)]
+    pairs = torch.cat([torch.stack((pick(s, int(share * count)), pick(t, int(share * count))), dim=1)
+                       for s, t, share in parts])
+    pairs = torch.unique(pairs[pizza[pairs[:, 0]] != pizza[pairs[:, 1]]], dim=0)
+    return pairs, ~successor[pairs[:, 0], kind[pairs[:, 1]]] & ~predecessor[pairs[:, 1], kind[pairs[:, 0]]]
+
+
 class PizzaDataset(torch.utils.data.Dataset):
     """One item per pizza: all its objects and all ordered pairs of distinct objects."""
 

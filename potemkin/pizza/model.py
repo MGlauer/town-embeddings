@@ -47,8 +47,13 @@ class ObjectEncoder(torch.nn.Module):
 
 class PizzaTownModel(torch.nn.Module):
     def __init__(self, classes: typing.Sequence[str], roles: typing.Sequence[str], dim: int = 8,
-                 houses: int = 3, cutouts: int = 2, role_houses: int = 3, role_cutouts: int = 2):
+                 houses: int = 1, cutouts: int = 0, role_houses: typing.Optional[int] = None,
+                 role_cutouts: typing.Optional[int] = None):
+        """All towns (of classes and roles) have one house and no cut-outs. Others are only created during the
+        training. The numbers of houses and cut-outs are only given to load checkpoints."""
         super().__init__()
+        role_houses = houses if role_houses is None else role_houses
+        role_cutouts = cutouts if role_cutouts is None else role_cutouts
         self.classes = list(classes)
         self.roles = list(roles)
         self.dim = dim
